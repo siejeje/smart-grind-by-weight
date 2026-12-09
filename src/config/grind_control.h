@@ -41,6 +41,7 @@ enum class GrinderPurgeMode {
 // Undershoot strategy - determine when to stop grinding during the predictive phase
 #define GRIND_UNDERSHOOT_TARGET_G 1.0f                                    // Default conservative undershoot target
 #define GRIND_LATENCY_TO_COAST_RATIO 1.0f                                 // Ratio of expected coast time to measured latency (e.g., 0.8 = 80%)
+#define GRIND_PREDICTIVE_EXTRA_UNDERSHOOT_G 0.25f                         // Extra margin on top of the predicted coast, so the main grind stops a little earlier and pulses finish the dose
 
 // Prime phase behavior
 #define GRIND_PRIME_TARGET_WEIGHT_G 1.0f                                   // Amount of coffee delivered during chute priming
@@ -63,8 +64,21 @@ enum class GrinderPurgeMode {
 // FLOW RATE PARAMETERS
 //------------------------------------------------------------------------------
 #define GRIND_FLOW_RATE_MIN_SANE_GPS 1.0f                                         // Minimum reasonable flow rate
-#define GRIND_FLOW_RATE_MAX_SANE_GPS 3.0f                                         // Maximum reasonable flow rate
+#define GRIND_FLOW_RATE_MAX_SANE_GPS 5.0f                                         // Maximum reasonable flow rate (fast grinders such as the Lelit PL72 exceed 3 g/s)
 #define GRIND_PULSE_FLOW_RATE_FALLBACK_GPS 1.5f                                   // Fallback pulse flow rate when measured rate is invalid or too low
+
+//------------------------------------------------------------------------------
+// PULSE CORRECTION
+//------------------------------------------------------------------------------
+// Each pulse is computed from the current settled weight: latency + (aim ratio * missing grams / flow rate).
+// Aiming below 100% compensates for grounds still delivered while the burrs spin down after a pulse.
+#define GRIND_PULSE_ERROR_AIM_RATIO 0.75f                                         // Fraction of the missing weight a pulse aims to deliver (raise towards 1.0 if too many pulses, lower if overshooting)
+
+// Settling after the motor stops (main grind and every pulse)
+#define GRIND_PULSE_MIN_POST_WAIT_MS 2000                                         // Minimum wait after the motor stops before the weight is evaluated (grounds still falling)
+#define GRIND_PULSE_SETTLING_WINDOW_MS 1000                                       // Stability window (~10 HX711 samples)
+#define GRIND_PULSE_SETTLING_TOLERANCE_G 0.05f                                    // Max standard deviation within the window to treat the weight as settled
+#define GRIND_PULSE_SETTLING_TIMEOUT_MS 3000                                      // If not settled within this time (after the minimum wait), use the averaged reading and continue
 
 //------------------------------------------------------------------------------
 // TIMING CONSTRAINTS (Hardware-dependent)

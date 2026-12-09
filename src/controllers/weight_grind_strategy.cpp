@@ -63,8 +63,12 @@ float WeightGrindStrategy::calculate_pulse_duration_ms(const GrindController& co
                                                        float error_grams) const {
     float clamped_flow_rate = get_clamped_pulse_flow_rate(controller);
 
+    // Aim for only part of the missing weight: the burrs keep delivering grounds while they spin down
+    // after the relay opens, so aiming for 100% overshoots on fast grinders.
+    float aimed_grams = error_grams * GRIND_PULSE_ERROR_AIM_RATIO;
+
     // Calculate the productive grinding time needed (excludes startup latency)
-    float productive_duration_ms = (error_grams / clamped_flow_rate) * 1000.0f;
+    float productive_duration_ms = (aimed_grams / clamped_flow_rate) * 1000.0f;
 
     // Motor latency is the base time needed to start the system
     float motor_latency_ms = controller.get_motor_response_latency();
@@ -108,9 +112,12 @@ void WeightGrindStrategy::run_predictive_phase(GrindController& controller,
         }
     }
 
+    // Stop a little earlier than the predicted coast so the pulses can finish the dose without overshooting
+    float stop_margin_g = controller.motor_stop_target_weight + GRIND_PREDICTIVE_EXTRA_UNDERSHOOT_G;
+
     // Only allow motor stop decision after motor has settled to avoid startup transients
     if (controller.grinder->is_motor_settled() &&
-        loop_data.current_weight >= (controller.target_weight - controller.motor_stop_target_weight)) {
+        loop_data.current_weight >= (controller.target_weight - stop_margin_g)) {
         controller.grinder->stop();
         controller.predictive_end_weight = loop_data.current_weight;
         controller.pulse_flow_rate = controller.weight_sensor->get_flow_rate_95th_percentile(2500);
@@ -124,10 +131,9 @@ void WeightGrindStrategy::run_pulse_decision_phase(GrindController& controller,
         return;
     }
 
-    float settled_weight;
-    if (!controller.weight_sensor->check_settling_complete(GRIND_SCALE_PRECISION_SETTLING_TIME_MS, &settled_weight)) {
-        return;
-    }
+    // The weight was already settled in PULSE_SETTLING; deciding on that value avoids a second
+    // stability wait (which could stall for seconds on a slowly drifting load cell).
+    float settled_weight = controller.pulse_settled_weight;
 
     float conservative_target = controller.target_weight - GRIND_ACCURACY_TOLERANCE_G;
     float error = conservative_target - settled_weight;
@@ -145,6 +151,11 @@ void WeightGrindStrategy::run_pulse_decision_phase(GrindController& controller,
 
     controller.current_pulse_duration_ms = calculate_pulse_duration_ms(controller, error);
     controller.pulse_history[controller.pulse_attempts].duration_ms = controller.current_pulse_duration_ms;
+
+    LOG_BLE("[PULSE] #%d weight=%.2fg missing=%.2fg flow=%.2fg/s (used %.2fg/s) duration=%.0fms\n",
+            controller.pulse_attempts + 1, settled_weight, controller.target_weight - settled_weight,
+            (float)controller.pulse_flow_rate, get_clamped_pulse_flow_rate(controller),
+            controller.current_pulse_duration_ms);
 
     controller.switch_phase(GrindPhase::PULSE_EXECUTE, loop_data);
     controller.grinder->start_pulse_rmt(static_cast<uint32_t>(controller.current_pulse_duration_ms));
@@ -165,9 +176,14 @@ void WeightGrindStrategy::run_pulse_settling_phase(GrindController& controller,
         return;
     }
 
-    if (loop_data.now - controller.phase_start_time >= controller.grind_latency_ms + GRIND_MOTOR_SETTLING_TIME_MS) {
-        if (controller.weight_sensor->check_settling_complete(GRIND_MOTOR_SETTLING_TIME_MS)) {
-            controller.switch_phase(GrindPhase::PULSE_DECISION, loop_data);
-        }
+    // Grounds keep falling for a while after the motor stops; HX711 delivers only ~10 samples/s, so a short
+    // window would report "settled" on 1-2 samples and fire the next pulse too early.
+    uint32_t min_wait_ms = max((uint32_t)GRIND_PULSE_MIN_POST_WAIT_MS,
+                               (uint32_t)(controller.grind_latency_ms + GRIND_MOTOR_SETTLING_TIME_MS));
+
+    float settled_weight;
+    if (controller.poll_post_motor_settling(loop_data, min_wait_ms, &settled_weight)) {
+        controller.pulse_settled_weight = settled_weight;
+        controller.switch_phase(GrindPhase::PULSE_DECISION, loop_data);
     }
 }

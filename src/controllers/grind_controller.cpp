@@ -144,6 +144,7 @@ void GrindController::start_grind(float target, uint32_t time_ms, GrindMode grin
     
     grind_latency_ms = 0;
     predictive_end_weight = 0;
+    pulse_settled_weight = 0;
     final_weight = 0;
     motor_stop_target_weight = GRIND_UNDERSHOOT_TARGET_G; // Start with a safe default
 
@@ -463,8 +464,15 @@ void GrindController::update() {
             break;
 
         case GrindPhase::FINAL_SETTLING:
-            // Wait for weight to settle with precision settling window
-            if (weight_sensor->check_settling_complete(GRIND_SCALE_PRECISION_SETTLING_TIME_MS)) {
+            if (mode == GrindMode::WEIGHT) {
+                // Weight already settled before the pulse decision; confirm with the noise-tolerant
+                // window and fall back to the averaged reading so a slow drift can't cause a timeout.
+                float settled_weight;
+                if (poll_post_motor_settling(loop_data, 0, &settled_weight)) {
+                    final_measurement(loop_data);
+                }
+            } else if (weight_sensor->check_settling_complete(GRIND_SCALE_PRECISION_SETTLING_TIME_MS)) {
+                // Time mode: wait for weight to settle with precision settling window
                 final_measurement(loop_data);
             }
             break;
@@ -619,6 +627,40 @@ void GrindController::monitor_mechanical_instability(const GrindLoopData& loop_d
     }
 
     last_mechanical_weight_ = loop_data.current_weight;
+}
+
+bool GrindController::poll_post_motor_settling(const GrindLoopData& loop_data, uint32_t min_wait_ms,
+                                               float* settled_weight_out) {
+    // Non-blocking settling check used after the motor stops (main grind, each pulse, final reading).
+    // 1) wait min_wait_ms from phase start so grounds still in flight can land,
+    // 2) accept the weight once the std deviation over GRIND_PULSE_SETTLING_WINDOW_MS is within tolerance,
+    // 3) if it never settles within GRIND_PULSE_SETTLING_TIMEOUT_MS, use the averaged reading anyway.
+    if (!weight_sensor) {
+        return false;
+    }
+
+    unsigned long elapsed_ms = loop_data.now - phase_start_time;
+    if (elapsed_ms < min_wait_ms) {
+        return false;
+    }
+
+    float std_dev_g = weight_sensor->get_standard_deviation_g(GRIND_PULSE_SETTLING_WINDOW_MS);
+    bool settled = std_dev_g <= GRIND_PULSE_SETTLING_TOLERANCE_G;
+    bool timed_out = (elapsed_ms - min_wait_ms) >= GRIND_PULSE_SETTLING_TIMEOUT_MS;
+    if (!settled && !timed_out) {
+        return false;
+    }
+
+    float averaged_weight = weight_sensor->get_average_weight(GRIND_PULSE_SETTLING_WINDOW_MS);
+    if (!settled) {
+        LOG_BLE("[PULSE] Settling fallback after %lums: std dev %.3fg, using average %.2fg\n",
+                elapsed_ms, std_dev_g, averaged_weight);
+    }
+
+    if (settled_weight_out) {
+        *settled_weight_out = averaged_weight;
+    }
+    return true;
 }
 
 void GrindController::final_measurement(const GrindLoopData& loop_data) {

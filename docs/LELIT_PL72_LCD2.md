@@ -2,8 +2,9 @@
 
 Port of the Smart Grind-by-Weight firmware to the **Waveshare ESP32-S3-Touch-LCD-2**
 (ST7789 SPI 240×320 display, CST816D touch) for the **Lelit William PL72** grinder.
-The grind-by-weight algorithm is unchanged from upstream. Everything board-specific is
-behind `BOARD_WAVESHARE_ESP32S3_TOUCH_LCD_2`, so the upstream AMOLED build is unaffected.
+Everything board-specific is behind `BOARD_WAVESHARE_ESP32S3_TOUCH_LCD_2`, so the upstream
+AMOLED build is unaffected. The pulse correction is tuned for the PL72, which is much faster than
+the Eureka Mignon (about 18 g in 7–8 s); see [Pulse correction tuning](#pulse-correction-tuning).
 
 ![Wiring diagram](img/wiring-diagram.png)
 
@@ -53,6 +54,18 @@ esptool --chip esp32s3 merge-bin -o smart-grind-lcd2-pl72-merged.bin \
 
 Flash it with [ESP Tool (esptool-js)](https://espressif.github.io/esptool-js/) in Chrome/Edge:
 address `0x0`, use **Erase Flash** first. If the board does not connect, hold BOOT while plugging in USB.
+The merged binary is for the **first installation only**: it overwrites the settings area (NVS at `0x9000`),
+so calibration, profiles and settings are lost.
+
+### Updating without losing settings
+
+- **USB (browser):** flash only `.pio/build/waveshare-esp32s3-touch-lcd-2/firmware.bin` at address
+  **`0x20000`** and do **not** tick Erase. Settings, calibration and profiles are kept.
+- **Bluetooth (OTA):** enable Bluetooth in the grinder menu, then
+  `python3 tools/grinder.py upload --force-full .pio/build/waveshare-esp32s3-touch-lcd-2/firmware.bin`.
+
+Do not mix the two methods. After the first Bluetooth update the device boots from the other OTA
+partition, so a later USB flash at `0x20000` is ignored until you flash the merged binary again.
 
 ## Pins (`src/config/hardware.h`)
 
@@ -136,9 +149,46 @@ LVGL now uses a custom allocator that puts its data in PSRAM (`src/ui/lv_mem_psr
 (without BLE), free internal heap went from 75 KB to 214 KB. The UI task stack is 12 KB
 (`SYS_TASK_UI_STACK_SIZE`). The startup log prints `Internal heap free` right before tasks are created.
 
+## Pulse correction tuning
+
+The PL72 grinds so fast that the upstream top-up logic overshot by 0.1–0.3 g. The changes below keep
+the adaptive algorithm (each pulse is computed from the current weight and the measured flow); only the
+margins and timing differ. All values are in `src/config/grind_control.h`.
+
+| Setting | Value | Purpose |
+|---|---|---|
+| `GRIND_PREDICTIVE_EXTRA_UNDERSHOOT_G` | 0.25 g | Extra margin on top of the predicted motor coast, so the main grind ends around 17.5 g for an 18 g dose |
+| `GRIND_FLOW_RATE_MAX_SANE_GPS` | 5.0 g/s | Upper clamp of the measured flow (was 3.0, which under-estimated the PL72 flow and made pulses too long) |
+| `GRIND_PULSE_ERROR_AIM_RATIO` | 0.75 | A pulse aims for 75 % of the missing weight, compensating for grounds delivered while the burrs spin down |
+| `GRIND_PULSE_MIN_POST_WAIT_MS` | 2000 ms | Minimum wait after the motor stops before the weight is evaluated |
+| `GRIND_PULSE_SETTLING_WINDOW_MS` | 1000 ms | Stability window (~10 HX711 samples; a 200 ms window held only 1–2 samples and always looked stable) |
+| `GRIND_PULSE_SETTLING_TOLERANCE_G` | 0.05 g | Max standard deviation in the window to accept the weight as settled |
+| `GRIND_PULSE_SETTLING_TIMEOUT_MS` | 3000 ms | If the weight never settles (noise, load-cell creep), the averaged reading is used and the grind continues |
+
+Pulse length = motor latency (from Tune Pulses) + `0.75 × missing grams / flow rate` (flow from the main grind,
+95th percentile of the last 2.5 s), capped at latency + 250 ms. With 0.5 g missing this is roughly 130–160 ms;
+near the target it shrinks almost to the latency. The weight is checked for stability once per pulse; the
+decision uses that value directly, and the final measurement uses the same noise-tolerant check.
+
+Each pulse is logged over Bluetooth (`python3 tools/grinder.py debug`):
+`[PULSE] #n weight=… missing=… flow=… duration=…`, and `[PULSE] Settling fallback …` when the timeout is used.
+
+Tuning hints:
+
+- Second pulse still fires although the first one already reached the target: increase `GRIND_PULSE_MIN_POST_WAIT_MS`
+  or lower `GRIND_PULSE_SETTLING_TOLERANCE_G` to 0.03 g.
+- Too many pulses: raise `GRIND_PULSE_ERROR_AIM_RATIO` towards 1.0. Still overshooting: lower it.
+- Main grind ends too late/early: adjust `GRIND_PREDICTIVE_EXTRA_UNDERSHOOT_G`.
+
+### Lifetime Stats
+
+Upstream counts only grinds that finish within ±0.03 g, so every overshoot was skipped and the counter stayed
+at 0. Overshoot grinds are now counted in all statistics (grind count, weight, motor time, pulses, average
+accuracy). Timeouts and grinds cancelled by the user are still excluded.
+
 ## Development notes
 
-- Top-ups use relay pulses of 50–300 ms; the minimum pulse time is in `src/config/grind_control.h` if the PL72 ever misses short pulses.
+- Top-up pulses are latency + up to 250 ms; the minimum pulse time comes from Tune Pulses (motor latency). If the PL72 ever misses short pulses, re-run Tune Pulses or raise `GRIND_AUTOTUNE_LATENCY_MIN_MS` in `src/config/grind_control.h`.
 - Branch history: port (`4aa8307`), UI scaling, wiring docs, pins on P2, status bar/battery/gestures, bug fixes, PSRAM allocator.
 - The wiring diagram is generated by `tools/docs/gen_wiring_diagram.py` (run from the repo root, needs `cairosvg`).
 - Emulation: Espressif QEMU (`qemu-system-xtensa -machine esp32s3 -m 8M -global driver=ssi_psram,property=is_octal,value=true`) can boot this firmware if BLE is skipped, `ARDUINO_USB_CDC_ON_BOOT=0` is set so logs go to UART0, and the startup ADC self-calibration (`adc_hw_calibration`) is patched to return immediately (QEMU has no ADC). It is useful for memory and boot-order checks, not for UI.

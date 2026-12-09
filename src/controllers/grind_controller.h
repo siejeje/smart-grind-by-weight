@@ -114,6 +114,7 @@ private:
     
     
     float predictive_end_weight;
+    float pulse_settled_weight;      // Settled weight measured after the motor stopped, used for the next pulse decision
     volatile float grind_latency_ms;        // Thread-safe for Core 0 access
     PulseReport pulse_history[GRIND_MAX_PULSE_ATTEMPTS];
     volatile float motor_stop_target_weight; // Thread-safe for Core 0 access
@@ -269,6 +270,7 @@ public:
 private:
     void switch_phase(GrindPhase new_phase, const GrindLoopData& loop_data = {});
     void final_measurement(const GrindLoopData& loop_data);
+    bool poll_post_motor_settling(const GrindLoopData& loop_data, uint32_t min_wait_ms, float* settled_weight_out);
     void monitor_mechanical_instability(const GrindLoopData& loop_data);
 
     bool check_timeout() const;
